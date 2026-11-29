@@ -10,7 +10,9 @@ import android.os.Binder;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.ResultReceiver;
 import android.service.notification.StatusBarNotification;
 import android.util.AtomicFile;
 import android.util.DisplayMetrics;
@@ -52,7 +54,7 @@ import org.json.JSONObject;
  */
 public final class HookEntry implements IXposedHookLoadPackage {
     private static final String TAG = "NotiHighlightsTR";
-    private static final String MODULE_PACKAGE = "com.s23u.notihighlights.tr";
+    public static final String MODULE_PACKAGE = "com.s23u.notihighlights.tr";
     private static final String ASSET_SCPM_POLICY = "assets/notification_ai_scpm_policies.json";
     private static final int MIN_AI_VERSION = 20261;
     private static final int MIN_LLM_MINOR_VERSION = 70;
@@ -722,7 +724,8 @@ public final class HookEntry implements IXposedHookLoadPackage {
                                 if (item != null) {
                                     String trimmed = item.trim();
                                     if (!trimmed.isEmpty()) {
-                                        valid.add(trimmed);
+                                        // Keywords are literal text, not regex fragments.
+                                        valid.add(Pattern.quote(trimmed));
                                     }
                                 }
                             }
@@ -1052,6 +1055,9 @@ public final class HookEntry implements IXposedHookLoadPackage {
                             ResolvedSummaryCallback resolved = resolveSummaryCallback(
                                     param.args[1], notiSummaryManagerClass, notiSummaryInputClass, summaryMgr);
                             if (resolved == null) {
+                                logInfo("resolveSummaryCallback failed for "
+                                        + param.args[1].getClass().getName()
+                                        + " -> falling back to Samsung summarizer");
                                 return;
                             }
 
@@ -1085,75 +1091,23 @@ public final class HookEntry implements IXposedHookLoadPackage {
                                     : null;
                             if (wl != null) {
                                 wl.setReferenceCounted(false);
-                                wl.acquire(35_000L);
+                                wl.acquire(40_000L);
                             }
 
                             final Handler mgrHandler = (Handler) XposedHelpers.getObjectField(mgr, "mHandler");
                             logInfo("Intercepted NotiSummarizer.detect -> delegating via NotiBridgeProvider for " + trackKey);
 
-                            summaryExecutor.execute(new Runnable() {
-                                @Override
-                                public void run() {
-                                    boolean ok = false;
-                                    String payload = "Internal bridge error";
-                                    try {
-                                        if (!configLoadedFromProvider) {
-                                            refreshConfigSync();
-                                        }
-                                        if (!cfgEnabled) {
-                                            ok = false;
-                                            payload = "NotiHighlights TR disabled";
-                                        } else if (sysContext == null) {
-                                            ok = false;
-                                            payload = "sysContext null";
-                                        } else {
-                                            Bundle req = new Bundle();
-                                            req.putString(NotiBridgeProvider.ARG_INPUT_JSON,
-                                                    inputJson != null ? inputJson : "");
-                                            req.putString(NotiBridgeProvider.ARG_NOTI_KEY, trackKey);
-
-                                            Bundle res;
-                                            long token = Binder.clearCallingIdentity();
-                                            try {
-                                                res = sysContext.getContentResolver().call(
-                                                        PROVIDER_URI,
-                                                        NotiBridgeProvider.METHOD_SUMMARIZE,
-                                                        null,
-                                                        req);
-                                            } finally {
-                                                Binder.restoreCallingIdentity(token);
-                                            }
-
-                                            if (res != null && res.getBoolean(NotiBridgeProvider.RES_OK, false)) {
-                                                String summary = res.getString(NotiBridgeProvider.RES_SUMMARY, "");
-                                                if (!summary.isEmpty()) {
-                                                    ok = true;
-                                                    payload = summary;
-                                                    long ms = res.getLong(NotiBridgeProvider.RES_LATENCY_MS, 0L);
-                                                    logInfo("Summary OK (" + ms + "ms) for " + trackKey);
-                                                } else {
-                                                    payload = "Empty summary returned";
-                                                }
-                                            } else {
-                                                payload = res != null
-                                                        ? res.getString(NotiBridgeProvider.RES_ERROR, "Unknown provider error")
-                                                        : "NotiBridgeProvider returned null";
-                                                logInfo("Summary rejected/failed for " + trackKey + ": " + payload);
-                                            }
-                                        }
-                                    } catch (Throwable t) {
-                                        ok = false;
-                                        payload = "Bridge exception: " + t.getMessage();
-                                        logError("summarizeExecutor failed for " + trackKey, t);
+                            final AtomicBoolean delivered = new AtomicBoolean(false);
+                            final class Delivery {
+                                void deliver(boolean ok, String payload) {
+                                    if (!delivered.compareAndSet(false, true)) {
+                                        return;
                                     }
-
-                                    final boolean deliverOk = ok;
-                                    final String deliverPayload = payload;
-                                    Runnable deliverTask = new Runnable() {
+                                    Runnable task = new Runnable() {
                                         @Override
                                         public void run() {
                                             try {
-                                                finalCb.accept(deliverOk, deliverPayload);
+                                                finalCb.accept(ok, payload);
                                             } catch (Throwable t) {
                                                 logError("finalCb.accept threw for " + trackKey, t);
                                             } finally {
@@ -1163,9 +1117,94 @@ public final class HookEntry implements IXposedHookLoadPackage {
                                         }
                                     };
                                     if (mgrHandler != null) {
-                                        mgrHandler.post(deliverTask);
+                                        mgrHandler.post(task);
                                     } else {
-                                        deliverTask.run();
+                                        task.run();
+                                    }
+                                }
+                            }
+                            final Delivery delivery = new Delivery();
+
+                            Handler callbackHandler = mgrHandler != null
+                                    ? mgrHandler : new Handler(Looper.getMainLooper());
+                            ResultReceiver resultReceiver = new ResultReceiver(callbackHandler) {
+                                @Override
+                                protected void onReceiveResult(int resultCode, Bundle resultData) {
+                                    boolean ok = resultData != null
+                                            && resultData.getBoolean(NotiBridgeProvider.RES_OK, false);
+                                    String payload = resultData != null
+                                            ? resultData.getString(NotiBridgeProvider.RES_SUMMARY, "")
+                                            : "";
+                                    if (ok && (payload == null || payload.isEmpty())) {
+                                        ok = false;
+                                        payload = "Empty summary returned";
+                                    }
+                                    if (!ok && resultData != null) {
+                                        String err = resultData.getString(NotiBridgeProvider.RES_ERROR, "");
+                                        if (err != null && !err.isEmpty()) {
+                                            payload = err;
+                                        }
+                                    }
+                                    if (!ok && (payload == null || payload.isEmpty())) {
+                                        payload = "Summary failed";
+                                    }
+                                    if (ok && resultData != null) {
+                                        long ms = resultData.getLong(NotiBridgeProvider.RES_LATENCY_MS, 0L);
+                                        logInfo("Summary OK (" + ms + "ms) for " + trackKey);
+                                    }
+                                    delivery.deliver(ok, payload);
+                                }
+                            };
+                            if (mgrHandler != null) {
+                                // Covers app death / dropped Binder reply; WakeLock has its own timeout.
+                                mgrHandler.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        delivery.deliver(false, "Summary timeout");
+                                    }
+                                }, 38_000L);
+                            }
+
+                            summaryExecutor.execute(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        if (!configLoadedFromProvider) {
+                                            refreshConfigSync();
+                                        }
+                                        if (!cfgEnabled) {
+                                            delivery.deliver(false, "NotiHighlights TR disabled");
+                                            return;
+                                        }
+                                        if (sysContext == null) {
+                                            delivery.deliver(false, "sysContext null");
+                                            return;
+                                        }
+                                        Bundle req = new Bundle();
+                                        req.putString(NotiBridgeProvider.ARG_INPUT_JSON,
+                                                inputJson != null ? inputJson : "");
+                                        req.putString(NotiBridgeProvider.ARG_NOTI_KEY, trackKey);
+                                        req.putParcelable(NotiBridgeProvider.ARG_RESULT_RECEIVER, resultReceiver);
+
+                                        Bundle ack;
+                                        long token = Binder.clearCallingIdentity();
+                                        try {
+                                            ack = sysContext.getContentResolver().call(
+                                                    PROVIDER_URI,
+                                                    NotiBridgeProvider.METHOD_SUMMARIZE,
+                                                    null,
+                                                    req);
+                                        } finally {
+                                            Binder.restoreCallingIdentity(token);
+                                        }
+                                        if (ack == null || !ack.getBoolean(NotiBridgeProvider.RES_OK, false)) {
+                                            delivery.deliver(false, ack != null
+                                                    ? ack.getString(NotiBridgeProvider.RES_ERROR, "Unknown provider error")
+                                                    : "NotiBridgeProvider returned null");
+                                        }
+                                    } catch (Throwable t) {
+                                        logError("summarizeExecutor failed for " + trackKey, t);
+                                        delivery.deliver(false, "Bridge exception: " + t.getMessage());
                                     }
                                 }
                             });
@@ -1181,10 +1220,12 @@ public final class HookEntry implements IXposedHookLoadPackage {
             return;
         }
         try {
-            IntentFilter filter = new IntentFilter();
-            filter.addAction(Intent.ACTION_USER_UNLOCKED);
-            filter.addAction(ACTION_SYNC_CONFIG);
-            filter.addAction(ACTION_TRIGGER_TEST_SUMMARY);
+            // Custom actions are accepted only from this app (same UID). ACTION_USER_UNLOCKED
+            // is a protected system broadcast and therefore uses a separate exported filter.
+            IntentFilter moduleFilter = new IntentFilter();
+            moduleFilter.addAction(ACTION_SYNC_CONFIG);
+            moduleFilter.addAction(ACTION_TRIGGER_TEST_SUMMARY);
+            IntentFilter systemFilter = new IntentFilter(Intent.ACTION_USER_UNLOCKED);
 
             BroadcastReceiver rx = new BroadcastReceiver() {
                 @Override
@@ -1221,7 +1262,8 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     }
                 }
             };
-            sysContext.registerReceiver(rx, filter, Context.RECEIVER_EXPORTED);
+            sysContext.registerReceiver(rx, moduleFilter, Context.RECEIVER_NOT_EXPORTED);
+            sysContext.registerReceiver(rx, systemFilter, Context.RECEIVER_EXPORTED);
             receiverRegistered = true;
             logInfo("Control BroadcastReceiver registered");
         } catch (Throwable t) {
