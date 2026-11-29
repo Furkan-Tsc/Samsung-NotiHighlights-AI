@@ -33,13 +33,17 @@ An LSPosed / Xposed module for **Samsung One UI 8.5 (Android 16)** devices that 
 5. Open **Samsung Notification Highlights Settings** (button inside the app) and enable **Summarize notifications** / **Priority notifications**.
 ## Privacy & Security
 - Your API key is stored locally in the app's private `SharedPreferences`.
-- The internal Binder bridge (`NotiBridgeProvider`) only accepts calls from `system_server` (UID 1000) and the app itself.
+- The internal Binder bridge (`NotiBridgeProvider`) only accepts calls from `system_server` (UID 1000) and the app itself. Summarization runs on a background executor, so no Binder thread is blocked by HTTPS calls.
+- Control broadcasts are accepted only from this app; the module's `ACTION_USER_UNLOCKED` registration is separate and system-only.
+- The signing keystore (`notihighlights_tr.jks`) is included for convenience. Its password defaults to `notihighlights` and can be overridden with the `NOTI_KEYSTORE_PASS` environment variable. For production, generate your own keystore — changing it changes the signing identity and breaks in-place updates.
 - **Note:** Summarized messaging notification text is sent to the LLM endpoint you configure. If you prefer 100% offline processing, point the endpoint to a local Ollama / LM Studio instance.
 ## Building from Source (Windows PowerShell)
-Requires **JDK 17** and **Android SDK Platform 36 + Build-Tools 36.0.0** (no Gradle / Android Studio needed):
+Requires **JDK 17+** and **Android SDK Platform 36 + Build-Tools 36.0.0** (no Gradle / Android Studio needed). Set `JAVA_HOME` and `ANDROID_HOME` (or `ANDROID_SDK_ROOT`), or make sure `javac.exe` is on `PATH`:
 ```powershell
+$env:NOTI_KEYSTORE_PASS = 'your-password'   # optional, overrides the default keystore password
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
+The root `notification_ai_scpm_policies.json` is the canonical policy file; `build.ps1` copies it into `assets/` before packaging, so edit the root copy and rebuild.
 Output APK: `build\NotiHighlightsAI.apk`
 ---
 ## Türkçe
@@ -59,5 +63,8 @@ Output APK: `build\NotiHighlightsAI.apk`
 3. Telefonu **yeniden başlatın**.
 4. **NotiHighlights AI** uygulamasını açıp sağlayıcınızı, API anahtarınızı ve model adınızı girin; **Kaydet ve Sisteme Uygula** butonuna basın.
 5. Uygulama içinden **Samsung Bildirim Öne Çıkanları Ayarlarını Aç** diyerek özetleme ve öncelikli bildirimleri aktif edin.
+### Derleme notu
+`build.ps1` artık sabit kullanıcı yolları yerine `JAVA_HOME` / `ANDROID_HOME` (veya `ANDROID_SDK_ROOT`) kullanır. Politikanın kaynağı kök dizindeki `notification_ai_scpm_policies.json` dosyasıdır; derleme sırasında `assets/` içine kopyalanır. Keystore şifresi `NOTI_KEYSTORE_PASS` ortam değişkeniyle değiştirilebilir.
+
 ### Lisans & Sorumluluk Reddi
 Bu proje eğitim ve kişisel kullanım amaçlıdır; Samsung Electronics ile herhangi bir resmi bağı yoktur.
