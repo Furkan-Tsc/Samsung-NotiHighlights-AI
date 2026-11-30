@@ -66,9 +66,9 @@ public final class LlmClient {
         try {
             String rawText;
             if (PrefsStore.DIALECT_GEMINI.equalsIgnoreCase(dialect)) {
-                rawText = callGemini(apiUrl, apiModel, apiKey, systemPrompt, inputJson);
+                rawText = callGemini(apiUrl, apiModel, apiKey, systemPrompt, inputJson, en);
             } else {
-                rawText = callOpenAiCompatible(apiUrl, apiModel, apiKey, systemPrompt, inputJson);
+                rawText = callOpenAiCompatible(apiUrl, apiModel, apiKey, systemPrompt, inputJson, en);
             }
 
             String cleaned = sanitizeSummary(rawText);
@@ -92,7 +92,7 @@ public final class LlmClient {
     }
 
     private static String callGemini(
-            String apiUrl, String model, String apiKey, String systemPrompt, String inputJson)
+            String apiUrl, String model, String apiKey, String systemPrompt, String inputJson, boolean en)
             throws IOException, JSONException {
         String cleanModel = model.startsWith("models/") ? model.substring("models/".length()) : model;
         if (cleanModel.isEmpty()) {
@@ -100,21 +100,38 @@ public final class LlmClient {
         }
         String resolvedUrl = apiUrl.replace("{model}", cleanModel);
 
-        String bodyWithThinking = buildGeminiBody(systemPrompt, inputJson, true);
-        try {
-            String resp = postJson(resolvedUrl, "x-goog-api-key", apiKey, bodyWithThinking);
-            return parseGeminiResponse(resp);
-        } catch (HttpStatusException e) {
-            if (e.code == 400 && e.body != null && e.body.toLowerCase(Locale.ROOT).contains("thinkingconfig")) {
-                String bodyNoThinking = buildGeminiBody(systemPrompt, inputJson, false);
-                String resp = postJson(resolvedUrl, "x-goog-api-key", apiKey, bodyNoThinking);
-                return parseGeminiResponse(resp);
+        // Gemini 2.5 and Gemini 3/4 use different thinking parameters. Try progressively
+        // simpler generationConfig variants so one model-specific rejection doesn't abort all.
+        String[] bodies = {
+            buildGeminiBody(systemPrompt, inputJson, cleanModel, 0),
+            buildGeminiBody(systemPrompt, inputJson, cleanModel, 1),
+            buildGeminiBody(systemPrompt, inputJson, cleanModel, 2)
+        };
+        HttpStatusException lastBadRequest = null;
+        for (String body : bodies) {
+            try {
+                String resp = postJson(resolvedUrl, "x-goog-api-key", apiKey, body);
+                return parseGeminiResponse(resp, en);
+            } catch (HttpStatusException e) {
+                if (e.code != 400 || isApiKeyRejected(e.body)) {
+                    throw e;
+                }
+                lastBadRequest = e;
             }
-            throw e;
         }
+        throw lastBadRequest;
     }
 
-    private static String buildGeminiBody(String systemPrompt, String inputJson, boolean disableThinking)
+    private static boolean isApiKeyRejected(String errorBody) {
+        if (errorBody == null) {
+            return false;
+        }
+        String lower = errorBody.toLowerCase(Locale.ROOT);
+        return lower.contains("api_key_invalid") || lower.contains("api key not valid");
+    }
+
+    private static String buildGeminiBody(
+            String systemPrompt, String inputJson, String model, int configVariant)
             throws JSONException {
         JSONObject root = new JSONObject();
 
@@ -125,27 +142,48 @@ public final class LlmClient {
         JSONObject userMsg = new JSONObject().put("role", "user").put("parts", new JSONArray().put(userPart));
         root.put("contents", new JSONArray().put(userMsg));
 
-        JSONObject genCfg = new JSONObject()
-                .put("temperature", 0.2)
-                .put("maxOutputTokens", 180);
-        if (disableThinking) {
+        String lowerModel = model.toLowerCase(Locale.ROOT);
+        boolean newer = lowerModel.startsWith("gemini-3") || lowerModel.startsWith("gemini-4");
+        boolean pro = lowerModel.contains("-pro");
+
+        JSONObject genCfg = new JSONObject();
+        genCfg.put("maxOutputTokens", (newer || pro) ? 512 : 180);
+        if (configVariant > 0) {
+            // Fallback: drop model-specific thinking settings, then temperature as well.
+            if (configVariant == 1) {
+                genCfg.put("temperature", 0.2);
+            }
+            root.put("generationConfig", genCfg);
+            return root.toString();
+        }
+
+        genCfg.put("temperature", 0.2);
+        if (newer) {
+            // Gemini 3/4 use thinkingLevel; thinkingBudget is a legacy 2.5 parameter.
+            genCfg.put("thinkingConfig",
+                    new JSONObject().put("thinkingLevel", pro ? "low" : "minimal"));
+        } else if (lowerModel.contains("2.5") && !pro) {
+            // 2.5 Flash accepts 0; 2.5 Pro cannot disable thinking (minimum 128).
             genCfg.put("thinkingConfig", new JSONObject().put("thinkingBudget", 0));
         }
         root.put("generationConfig", genCfg);
         return root.toString();
     }
 
-    private static String parseGeminiResponse(String respJson) throws JSONException, IOException {
+    private static String parseGeminiResponse(String respJson, boolean en)
+            throws JSONException, IOException {
         JSONObject root = new JSONObject(respJson);
         JSONArray candidates = root.optJSONArray("candidates");
         if (candidates == null || candidates.length() == 0) {
-            throw new IOException("Gemini yanıtında candidate yok: " + truncate(respJson, 180));
+            throw new IOException((en ? "No candidate in Gemini response: " : "Gemini yanıtında candidate yok: ")
+                    + truncate(respJson, 180));
         }
         JSONObject first = candidates.getJSONObject(0);
         JSONObject content = first.optJSONObject("content");
         if (content == null) {
             String finish = first.optString("finishReason", "UNKNOWN");
-            throw new IOException("Gemini içerik döndürmedi (finishReason=" + finish + ")");
+            throw new IOException((en ? "Gemini returned no content (finishReason="
+                    : "Gemini içerik döndürmedi (finishReason=") + finish + ")");
         }
         JSONArray parts = content.optJSONArray("parts");
         if (parts == null || parts.length() == 0) {
@@ -169,7 +207,7 @@ public final class LlmClient {
     }
 
     private static String callOpenAiCompatible(
-            String apiUrl, String model, String apiKey, String systemPrompt, String inputJson)
+            String apiUrl, String model, String apiKey, String systemPrompt, String inputJson, boolean en)
             throws IOException, JSONException {
         JSONObject root = new JSONObject();
         if (!model.isEmpty()) {
@@ -187,7 +225,8 @@ public final class LlmClient {
         JSONObject json = new JSONObject(resp);
         JSONArray choices = json.optJSONArray("choices");
         if (choices == null || choices.length() == 0) {
-            throw new IOException("API choices boş: " + truncate(resp, 180));
+            throw new IOException((en ? "API returned no choices: " : "API choices boş: ")
+                    + truncate(resp, 180));
         }
         JSONObject msg = choices.getJSONObject(0).optJSONObject("message");
         return msg != null ? msg.optString("content", "") : "";

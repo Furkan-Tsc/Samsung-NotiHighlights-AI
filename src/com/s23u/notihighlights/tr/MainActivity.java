@@ -66,14 +66,14 @@ public final class MainActivity extends Activity {
                 "gemini",
                 PrefsStore.DIALECT_GEMINI,
                 "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                "gemini-3.8-flash"),
+                PrefsStore.DEFAULT_API_MODEL),
         new Preset(
                 "Groq (Ücretsiz)",
                 "Groq (Free)",
                 "groq",
                 PrefsStore.DIALECT_OPENAI,
                 "https://api.groq.com/openai/v1/chat/completions",
-                "qwen/qwen3.8-27b"),
+                "qwen/qwen3.6-27b"),
         new Preset(
                 "OpenAI",
                 "OpenAI",
@@ -130,6 +130,11 @@ public final class MainActivity extends Activity {
 
     private String t(String tr, String en) {
         return isEn ? en : tr;
+    }
+
+    private void sendModuleBroadcast(String action) {
+        // Explicit package keeps the broadcast inside this app (system_server receiver is NOT_EXPORTED).
+        sendBroadcast(new Intent(action).setPackage(HookEntry.MODULE_PACKAGE));
     }
 
     @Override
@@ -519,7 +524,7 @@ public final class MainActivity extends Activity {
                 .putInt(PrefsStore.KEY_MIN_WORDS, parsePosInt(etMinWords, PrefsStore.DEFAULT_MIN_WORDS))
                 .apply();
 
-        sendBroadcast(new Intent(HookEntry.ACTION_SYNC_CONFIG));
+        sendModuleBroadcast(HookEntry.ACTION_SYNC_CONFIG);
         refreshStatusAndLogs();
         if (showToast) {
             Toast.makeText(
@@ -631,7 +636,7 @@ public final class MainActivity extends Activity {
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    sendBroadcast(new Intent(HookEntry.ACTION_TRIGGER_TEST_SUMMARY));
+                    sendModuleBroadcast(HookEntry.ACTION_TRIGGER_TEST_SUMMARY);
                 }
             }, 1200L);
         }
