@@ -511,7 +511,6 @@ public final class MainActivity extends Activity {
                 .putString(PrefsStore.KEY_APP_LANG, isEn ? PrefsStore.LANG_EN : PrefsStore.LANG_TR)
                 .putString(PrefsStore.KEY_PROVIDER_TYPE, p.type)
                 .putString(PrefsStore.KEY_API_DIALECT, p.dialect)
-                .putString(PrefsStore.KEY_API_KEY, etApiKey.getText().toString().trim())
                 .putString(PrefsStore.KEY_API_MODEL, etModel.getText().toString().trim())
                 .putString(PrefsStore.KEY_API_URL, etUrl.getText().toString().trim())
                 .putString(PrefsStore.KEY_SYSTEM_PROMPT, etPrompt.getText().toString().trim())
@@ -523,6 +522,7 @@ public final class MainActivity extends Activity {
                 .putInt(PrefsStore.KEY_WAIT_GROUP_SEC, parsePosInt(etWaitGroup, PrefsStore.DEFAULT_WAIT_GROUP_SEC))
                 .putInt(PrefsStore.KEY_MIN_WORDS, parsePosInt(etMinWords, PrefsStore.DEFAULT_MIN_WORDS))
                 .apply();
+        PrefsStore.setApiKey(this, etApiKey.getText().toString().trim());
 
         sendModuleBroadcast(HookEntry.ACTION_SYNC_CONFIG);
         refreshStatusAndLogs();

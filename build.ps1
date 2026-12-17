@@ -1,15 +1,31 @@
+param(
+    [string]$Keystore = $env:NOTI_KEYSTORE_PATH,
+    [string]$StorePass = $env:NOTI_KEYSTORE_PASS,
+    [string]$KeyAlias = $(if ($env:NOTI_KEY_ALIAS) { $env:NOTI_KEY_ALIAS } else { 'notihighlights_release' }),
+    [string]$KeyPass = $env:NOTI_KEY_PASS,
+    [switch]$GenerateKeystore
+)
+
 $ErrorActionPreference = 'Stop'
 $env:JAVA_TOOL_OPTIONS = '-Duser.language=en -Duser.country=US'
 
 $Root = $PSScriptRoot
 
-# Resolve the JDK from JAVA_HOME, falling back to javac on PATH (no hard-coded user paths).
+# Resolve the JDK from JAVA_HOME, javac on PATH, or user .jdks (no hardcoded username paths).
 $JdkBin = $null
 if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\javac.exe'))) {
     $JdkBin = Join-Path $env:JAVA_HOME 'bin'
 } else {
     $javacCmd = Get-Command javac.exe -ErrorAction SilentlyContinue
-    if ($javacCmd) { $JdkBin = Split-Path -Parent $javacCmd.Source }
+    if ($javacCmd) {
+        $JdkBin = Split-Path -Parent $javacCmd.Source
+    } elseif ($env:USERPROFILE -and (Test-Path (Join-Path $env:USERPROFILE '.jdks'))) {
+        $JdkBin = Get-ChildItem -Path (Join-Path $env:USERPROFILE '.jdks') -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'bin' } |
+            Where-Object { Test-Path (Join-Path $_ 'javac.exe') } |
+            Select-Object -First 1
+    }
 }
 if (-not $JdkBin) { throw 'javac.exe not found. Set JAVA_HOME or add a JDK 17+ bin directory to PATH.' }
 
@@ -17,9 +33,13 @@ $Javac = Join-Path $JdkBin 'javac.exe'
 $Jar = Join-Path $JdkBin 'jar.exe'
 $Keytool = Join-Path $JdkBin 'keytool.exe'
 
-# Resolve the Android SDK from ANDROID_SDK_ROOT / ANDROID_HOME (no hard-coded user paths).
+# Resolve the Android SDK from ANDROID_SDK_ROOT / ANDROID_HOME / LOCALAPPDATA (no hardcoded username paths).
 $SdkRoot = $env:ANDROID_SDK_ROOT
 if (-not $SdkRoot) { $SdkRoot = $env:ANDROID_HOME }
+if (-not $SdkRoot -and $env:LOCALAPPDATA) {
+    $defaultSdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
+    if (Test-Path $defaultSdk) { $SdkRoot = $defaultSdk }
+}
 if (-not $SdkRoot) { throw 'Set ANDROID_HOME or ANDROID_SDK_ROOT to your Android SDK directory.' }
 $AndroidJar = Join-Path $SdkRoot 'platforms\android-36\android.jar'
 $BuildTools = Join-Path $SdkRoot 'build-tools\36.0.0'
@@ -30,14 +50,15 @@ $D8 = Join-Path $BuildTools 'd8.bat'
 $ZipAlign = Join-Path $BuildTools 'zipalign.exe'
 $ApkSigner = Join-Path $BuildTools 'apksigner.bat'
 
+if (-not $Keystore) { throw 'Signing keystore path is required. Set NOTI_KEYSTORE_PATH or pass -Keystore.' }
+if (-not $StorePass) { throw 'Keystore password is required. Set NOTI_KEYSTORE_PASS or pass -StorePass.' }
+if (-not $KeyPass) { $KeyPass = $StorePass }
+
 $BuildDir = Join-Path $Root 'build'
 $StubsOut = Join-Path $BuildDir 'stubs'
 $GenOut = Join-Path $BuildDir 'gen'
 $ClassesOut = Join-Path $BuildDir 'classes'
 $DexOut = Join-Path $BuildDir 'dex'
-$Keystore = Join-Path $Root 'notihighlights_tr.jks'
-$StorePass = if ($env:NOTI_KEYSTORE_PASS) { $env:NOTI_KEYSTORE_PASS } else { throw 'Set NOTI_KEYSTORE_PASS' }
-$KeyPass = $StorePass
 
 if (Test-Path $BuildDir) {
     Remove-Item -Recurse -Force $BuildDir
@@ -45,15 +66,22 @@ if (Test-Path $BuildDir) {
 New-Item -ItemType Directory -Force -Path $StubsOut, $GenOut, $ClassesOut, $DexOut | Out-Null
 
 if (-not (Test-Path $Keystore)) {
-    Write-Host 'Generating keystore...'
+    if (-not $GenerateKeystore) {
+        throw "Signing keystore not found: $Keystore. Set NOTI_KEYSTORE_PATH or pass -GenerateKeystore."
+    }
+    $ksParent = Split-Path -Parent $Keystore
+    if ($ksParent -and -not (Test-Path $ksParent)) {
+        New-Item -ItemType Directory -Force -Path $ksParent | Out-Null
+    }
+    Write-Host "Generating keystore at $Keystore..."
     $p = Start-Process -FilePath $Keytool -ArgumentList @(
         '-genkeypair', '-v',
         '-keystore', $Keystore,
         '-storepass', $StorePass,
-        '-alias', 'notihighlights',
+        '-alias', $KeyAlias,
         '-keypass', $KeyPass,
         '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000',
-        '-dname', 'CN=NotiHighlightsTR,O=LocalMod,C=TR'
+        '-dname', 'CN=NotiHighlightsAI,O=FurkanTsc,C=TR'
     ) -NoNewWindow -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "keytool failed with exit code $($p.ExitCode)" }
 }
@@ -126,6 +154,7 @@ Write-Host '9. Signing APK...'
 $OutApk = Join-Path $BuildDir 'NotiHighlightsAI.apk'
 & $ApkSigner sign `
     --ks $Keystore `
+    --ks-key-alias $KeyAlias `
     "--ks-pass=pass:$StorePass" `
     "--key-pass=pass:$KeyPass" `
     --out $OutApk `
